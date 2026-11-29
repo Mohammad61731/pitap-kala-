@@ -38,10 +38,19 @@ jobs:
         run: test -s firebase/google-services.json && cp firebase/google-services.json app/google-services.json || echo "no firebase yet"
       - name: Unit tests
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle testDebugUnitTest --stacktrace
+        run: gradle testDebugUnitTest --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/unit.log"; exit ${PIPESTATUS[0]}
       - name: Build debug
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle :app:assembleDebug --stacktrace
+        run: gradle :app:assembleDebug --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/debug.log"; exit ${PIPESTATUS[0]}
+      - name: Show errors
+        if: failure()
+        run: |
+          echo "=========== خطاهای مهم ==========="
+          for f in unit.log debug.log; do
+            test -f "$f" || continue
+            echo "----- $f -----"
+            grep -nE "^e: |^w: .*Unresolved|What went wrong|FAILED|Execution failed|error:|AssertionError|Unresolved reference|Test.*FAILED" -A2 "$f" | head -n 120
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: PitapKala-DEBUG
