@@ -1,0 +1,48 @@
+name: Build APK from ZIP
+# فقط همین فایل + یک فایل zip پروژه را در ریشه‌ی مخزن بگذار ؛ گیت‌هاب خودش zip را باز و بیلد می‌کند.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SB_URL: ${{ secrets.SB_URL }}
+      SB_KEY: ${{ secrets.SB_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: |
+          Z=$(ls -t *.zip 2>/dev/null | head -n 1)
+          test -n "$Z" || { echo "هیچ فایل zip در ریشه‌ی مخزن نیست"; exit 1; }
+          echo "ZIP: $Z"
+          rm -rf work && mkdir work && unzip -q "$Z" -d work
+          # اگر zip یک پوشه‌ی بیرونی دارد ، برو داخلش
+          if [ ! -f work/settings.gradle.kts ]; then
+            D=$(dirname "$(find work -maxdepth 3 -name settings.gradle.kts | head -n 1)")
+            test -f "$D/settings.gradle.kts" || { echo "settings.gradle.kts در zip پیدا نشد"; exit 1; }
+            echo "PROJECT_DIR=$D" >> $GITHUB_ENV
+          else
+            echo "PROJECT_DIR=work" >> $GITHUB_ENV
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Firebase config (optional)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: test -s firebase/google-services.json && cp firebase/google-services.json app/google-services.json || echo "no firebase yet"
+      - name: Unit tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle testDebugUnitTest --stacktrace
+      - name: Build debug
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle :app:assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PitapKala-DEBUG
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
