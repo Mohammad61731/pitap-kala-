@@ -38,10 +38,13 @@ jobs:
         run: test -s firebase/google-services.json && cp firebase/google-services.json app/google-services.json || echo "no firebase yet"
       - name: Unit tests
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle testDebugUnitTest --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/unit.log"; exit ${PIPESTATUS[0]}
+        # --continue: بعد از اولین ماژول ناموفق نمی‌ایستد و خطای همه‌ی ماژول‌ها را یک‌جا نشان می‌دهد
+        run: gradle testDebugUnitTest --continue --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/unit.log"; exit ${PIPESTATUS[0]}
       - name: Build debug
+        # حتی اگر تست‌ها شکست خورده باشند ، بیلد APK هم اجرا می‌شود تا خطاهای آن هم دیده شود
+        if: ${{ !cancelled() && env.PROJECT_DIR != '' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle :app:assembleDebug --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/debug.log"; exit ${PIPESTATUS[0]}
+        run: gradle :app:assembleDebug --continue --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/debug.log"; exit ${PIPESTATUS[0]}
       - name: Show errors
         if: failure()
         run: |
