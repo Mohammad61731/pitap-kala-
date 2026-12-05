@@ -1,50 +1,118 @@
 name: Build APK from ZIP
-# فقط همین فایل + یک فایل zip پروژه را در ریشه‌ی مخزن بگذار ؛ گیت‌هاب خودش zip را باز و بیلد می‌کند.
+
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     env:
       SB_URL: ${{ secrets.SB_URL }}
       SB_KEY: ${{ secrets.SB_KEY }}
+
     steps:
       - uses: actions/checkout@v4
+
       - name: Unzip project
         run: |
-          Z=$(ls -t *.zip 2>/dev/null | head -n 1)
+          Z=$(find . -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
           test -n "$Z" || { echo "هیچ فایل zip در ریشه‌ی مخزن نیست"; exit 1; }
           echo "ZIP: $Z"
-          rm -rf work && mkdir work && unzip -q "$Z" -d work
-          # اگر zip یک پوشه‌ی بیرونی دارد ، برو داخلش
-          if [ ! -f work/settings.gradle.kts ]; then
-            D=$(dirname "$(find work -maxdepth 3 -name settings.gradle.kts | head -n 1)")
-            test -f "$D/settings.gradle.kts" || { echo "settings.gradle.kts در zip پیدا نشد"; exit 1; }
-            echo "PROJECT_DIR=$D" >> $GITHUB_ENV
+
+          rm -rf work
+          mkdir -p work
+
+          python3 - "$Z" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive_path = Path(sys.argv[1])
+          destination = Path("work").resolve()
+          recovered = 0
+
+          with zipfile.ZipFile(archive_path) as archive:
+              for item in archive.infolist():
+                  name = item.filename.replace("\\", "/")
+                  path = PurePosixPath(name)
+
+                  if path.is_absolute() or ".." in path.parts:
+                      print("SKIP unsafe path:", repr(name))
+                      continue
+
+                  if item.is_dir():
+                      continue
+
+                  parts = list(path.parts)
+                  if not parts:
+                      continue
+
+                  # جلوگیری از خطای نام فایل یا مسیر بیش از حد طولانی
+                  if len(str(path)) > 220 or any(len(part) > 150 for part in parts):
+                      recovered += 1
+                      suffix = Path(parts[-1]).suffix[:20]
+                      parts = ["_recovered_names", f"file_{recovered:04d}{suffix}"]
+                      print("RENAMED long filename:", repr(name[:100]))
+
+                  target = destination.joinpath(*parts).resolve()
+
+                  if not target.is_relative_to(destination):
+                      print("SKIP invalid destination:", repr(name))
+                      continue
+
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with archive.open(item) as source, open(target, "wb") as output:
+                      output.write(source.read())
+
+          print("ZIP extraction completed.")
+          print("Recovered long filenames:", recovered)
+          PY
+
+          if [ -f work/settings.gradle.kts ]; then
+            echo "PROJECT_DIR=work" >> "$GITHUB_ENV"
           else
-            echo "PROJECT_DIR=work" >> $GITHUB_ENV
+            D=$(find work -maxdepth 4 -name settings.gradle.kts -type f | head -n 1 | xargs -r dirname)
+            test -f "$D/settings.gradle.kts" || {
+              echo "settings.gradle.kts در zip پیدا نشد"
+              exit 1
+            }
+            echo "PROJECT_DIR=$D" >> "$GITHUB_ENV"
           fi
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
+
       - name: Firebase config (optional)
         working-directory: ${{ env.PROJECT_DIR }}
-        run: test -s firebase/google-services.json && cp firebase/google-services.json app/google-services.json || echo "no firebase yet"
+        run: |
+          if [ -s firebase/google-services.json ]; then
+            cp firebase/google-services.json app/google-services.json
+          else
+            echo "no firebase yet"
+          fi
+
       - name: Unit tests
         working-directory: ${{ env.PROJECT_DIR }}
-        # --continue: بعد از اولین ماژول ناموفق نمی‌ایستد و خطای همه‌ی ماژول‌ها را یک‌جا نشان می‌دهد
-        run: gradle testDebugUnitTest --continue --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/unit.log"; exit ${PIPESTATUS[0]}
+        run: |
+          set -o pipefail
+          gradle testDebugUnitTest --continue --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/unit.log"
+
       - name: Build debug
-        # حتی اگر تست‌ها شکست خورده باشند ، بیلد APK هم اجرا می‌شود تا خطاهای آن هم دیده شود
         if: ${{ !cancelled() && env.PROJECT_DIR != '' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle :app:assembleDebug --continue --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/debug.log"; exit ${PIPESTATUS[0]}
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --continue --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/debug.log"
+
       - name: Show errors
         if: failure()
         run: |
@@ -54,7 +122,15 @@ jobs:
             echo "----- $f -----"
             grep -nE "^e: |^w: .*Unresolved|What went wrong|FAILED|Execution failed|error:|AssertionError|Unresolved reference|Test.*FAILED" -A2 "$f" | head -n 120
           done
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload APK and test reports
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: PitapKala-DEBUG
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          name: PitapKala-DEBUG-and-Reports
+          if-no-files-found: warn
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+            ${{ env.PROJECT_DIR }}/**/build/test-results/testDebugUnitTest/*.xml
+            unit.log
+            debug.log
